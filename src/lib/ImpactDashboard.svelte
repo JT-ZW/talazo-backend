@@ -20,13 +20,21 @@
  const latest=(metric:ImpactMetric,monthly=false)=>(monthly?monthEntries:throughMonth).find(entry=>entry.metric===metric);
  const number=(value:number)=>new Intl.NumberFormat('en',{maximumFractionDigits:4}).format(value);
  const format=(value:number,unit:string)=>number(value)+(unit==='%'?'%':' '+unit);
- let liveZones=$derived(new Set<string>(data.tables.talazo_monitoring.filter((row:any)=>row.environment==='live'&&row.status==='active'&&row.provider_id).map((row:any)=>row.zone_id)));
- let liveArea=$derived(data.tables.talazo_zones.filter((row:any)=>liveZones.has(row.id)).reduce((sum:number,row:any)=>sum+Number(row.area_sqm),0)/10000);
- let activated=$derived(data.users.filter((user:any)=>user.status==='active').length);
- let communities=$derived(new Set(data.tables.talazo_farms.map((farm:any)=>farm.district?.trim().toLowerCase()).filter(Boolean)).size);
+ let portfolio=$derived(data.portfolio);
+ let liveArea=$derived(portfolio.monitoredSqm/10000);
+ const operational=(key:ImpactMetric)=>key==='onboarded'
+  ? number(portfolio.total)+' registered on the platform'
+  : key==='monitoredArea'?format(liveArea,'ha')+' under active live satellite monitoring':'';
  let summary=$derived([
   'Talazo impact | '+month,
   'Talazo app developed (project owner confirmed).',
+  ...(data.farmerRegisterAvailable?[
+   'Current platform figures at export time',
+   'Registered farmers: '+number(portfolio.total),
+   'Farmers on a paid plan: '+number(portfolio.paid),
+   'Active live satellite area: '+format(liveArea,'ha'),
+   'Pilot eligibility, retention and sensor coverage are tracked through fellowship evidence.'
+  ]:[]),
   ...targets.flatMap(goal=>goal.items.map(([key,target])=>{
    const item=latest(key),metric=impactMetrics[key];
    return metric.label+': '+(item?format(item.value,metric.unit)+' (reported '+item.period.slice(0,7)+')':'Not reported')+' / target '+format(target,metric.unit);
@@ -63,6 +71,7 @@
       <span>{info.label}</span>
       <strong>{item?format(item.value,info.unit):'Not reported'} <small>/ {format(target,info.unit)}</small></strong>
       {#if item}<meter min="0" max={target} value={Math.min(target,item.value)} aria-label={info.label}></meter><small>Recorded for {item.period.slice(0,7)}</small>{/if}
+      {#if data.farmerRegisterAvailable&&operational(key)}<small>Current platform figure · {operational(key)}</small>{/if}
      </div>
     {/each}
     <button class="p-button subtle" type="button" disabled={!data.impactAvailable} onclick={()=>void record(goal.items[0][0])}>Record progress</button>
@@ -74,15 +83,15 @@
   </section>
  {/each}
 </div>
-<section class="p-card">
+{#if data.farmerRegisterAvailable}<section class="p-card">
  <h2>Current operational indicators</h2>
  <p>Live workspace figures provide context for the fellowship updates. Pilot eligibility and sensor coverage are recorded with evidence.</p>
  <div class="impact-operational">
-  <a href="/admin/users"><strong>{number(activated)}</strong><span>Active workspace accounts</span></a>
+  <a href="/admin/users"><strong>{number(portfolio.total)}</strong><span>Registered farmers</span></a>
+  <a href="/admin/users"><strong>{number(portfolio.paid)}</strong><span>Farmers on a paid plan</span></a>
   <a href="/admin/requests"><strong>{number(liveArea)} ha</strong><span>Active live satellite area</span></a>
-  <a href="/admin/crops"><strong>{number(communities)}</strong><span>Districts with saved farms</span></a>
  </div>
-</section>
+</section>{/if}
 <section class="p-card">
  <h2>Venture and ESG measures</h2>
  <p>Record each figure for the selected month. For water savings, record the comparison baseline and measurement method.</p>

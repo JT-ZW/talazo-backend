@@ -16,13 +16,15 @@ import {providerProduct} from './products';
 import {createSupabase} from './supabase';
 import {monitoringConfirmed} from './monitoring-confirmation.mjs';
 import {applyFieldChange} from './field-changes';
+import {farmerAge,farmerGenders,farmerPlans,farmerPortfolio} from '../farmer-register.mjs';
+import {boundaryJSON,parseBoundary} from '../map-boundary.mjs';
 
 // Fetch successive RLS-scoped pages in stable primary-key order. A silent
 // 500-row limit made portfolio totals and admin queues incomplete at scale.
-async function rows(client:ReturnType<typeof createSupabase>,table:string,keys=['id']){
+async function rows(client:ReturnType<typeof createSupabase>,table:string,keys=['id'],draftsOnly=false){
  const all:any[]=[];
  for(let offset=0;offset<50000;offset+=500){
-  let query=client.from(table).select('*');for(const key of keys)query=query.order(key);
+  let query=client.from(table).select('*');if(draftsOnly)query=query.is('registered_user',null);for(const key of keys)query=query.order(key);
   const result=await query.range(offset,offset+499);
   if(result.error)error(503,'Farm data could not be loaded. Please retry or contact Talazo.');
   all.push(...(result.data||[]));if((result.data||[]).length<500)return all;
@@ -39,6 +41,17 @@ export async function loadPortal(event:RequestEvent,admin=false) {
  const results=await Promise.all(queries.map(t=>rows(auth.client,t,keys[t]||['id'])));
  const tables=Object.fromEntries(queries.map((t,i)=>[t,results[i]]));
  const users=auth.isAdmin?await rows(auth.client,'talazo_accounts',['user_id']):[];
+ let farmerRegisterAvailable=false,farmerDrafts:any[]=[];
+ let portfolio=farmerPortfolio([],[],tables);
+ if(admin&&['users','impact'].includes(event.params.section||'')){
+  const admins=await auth.client.rpc('talazo_farmer_admin_ids');
+  farmerRegisterAvailable=!admins.error;
+  if(admins.error&&!['PGRST202','42883'].includes(admins.error.code))error(503,'The farmer register could not be loaded.');
+  if(farmerRegisterAvailable){
+   portfolio=farmerPortfolio(users,admins.data||[],tables);
+   if(event.params.section==='users')farmerDrafts=await rows(auth.client,'talazo_farmer_drafts',['id'],true);
+  }
+ }
  let impactEntries:any[]=[];
  let impactAvailable=true;
  if(admin&&event.params.section==='impact'){
@@ -70,7 +83,7 @@ export async function loadPortal(event:RequestEvent,admin=false) {
  const alerts=await rows(auth.client,'talazo_alerts');
  const historyRequests=await rows(auth.client,'talazo_history_requests');
  const alertPreference=await auth.client.from('talazo_alert_preferences').select('enabled,ndvi_drop').eq('user_id',auth.user.id).maybeSingle();
- return {admin,isAdmin:auth.isAdmin,section:event.params.section,name:auth.account?.name||'Talazo administrator',userId:auth.user.id,insightZoneIds,
+ return {admin,isAdmin:auth.isAdmin,section:event.params.section,name:auth.account?.name||'Talazo administrator',userId:auth.user.id,insightZoneIds,farmerRegisterAvailable,farmerDrafts,portfolio,
   tables,users,jobs,changes,alerts,historyRequests,supportAvailable,supportRequests,accountEmail:!admin&&event.params.section==='account'?auth.user.email:null,accountStatus:auth.account?.status,impactEntries,impactAvailable,alertPreference:alertPreference.data,providerFields,providerStatus:providerStatus?.data||null,events:events?.data||[],period:month(),environment:provider().environment,initialZone:event.url.searchParams.get('field')||'',
   liveRegistrationIssue:tables.talazo_monitoring.some((m:any)=>m.environment==='live'&&m.status==='uncertain'),
   emailReady:Boolean(env.RESEND_API_KEY&&env.INVITATION_FROM),providerConfigured:Boolean(env.FARMONAUT_API_KEY),mapsConfigured:Boolean(publicEnv.PUBLIC_GOOGLE_MAPS_API_KEY)};
@@ -83,8 +96,148 @@ async function sendInvitation(email:string,link:string,name:string) {
  });
  if(!response.ok) throw new Error('Email delivery failed. The account remains approved; generate a new link to retry.');
 }
+function farmerDemographics(gender:unknown,dateOfBirth:unknown,reportedArea:unknown){
+ if(typeof gender!=='string'||(gender&&!Object.hasOwn(farmerGenders,gender)))throw new Error('Select Male or Female.');
+ if(typeof dateOfBirth!=='string'||(dateOfBirth&&farmerAge(dateOfBirth)===null))throw new Error('Enter a valid date of birth on or before today.');
+ if(typeof reportedArea!=='string')throw new Error('Enter reported area in hectares.');
+ const reportedSqm=reportedArea.trim()?hectares(reportedArea.trim()):null;
+ if(reportedSqm===0)throw new Error('Reported area must be greater than zero.');
+ return {gender,dateOfBirth,reportedSqm};
+}
+
+async function farmerRegistrationInput(event:RequestEvent){
+ const form=await event.request.formData();
+ const id=String(form.get('id')||'');
+ const input=String(form.get('payload')||'');
+ if(!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)||new TextEncoder().encode(input).length>200000)
+  throw new Error('The registration is invalid or the field boundaries are too large.');
+ const raw=JSON.parse(input);
+ function field(value:unknown,max:number){
+  if(typeof value!=='string'||value.length>max)throw new Error('Review the length of the registration details.');
+  return value.trim();
+ }
+ if(!raw||!['full','invite'].includes(raw.mode)||!Object.hasOwn(farmerPlans,raw.plan)||!Array.isArray(raw.fields)||raw.fields.length>20)
+  throw new Error('Choose a registration type and plan, and enter up to 20 fields.');
+ const fields=(raw.fields as Record<string,unknown>[]).map(item=>({
+  name:field(item?.name,120),crop:field(item?.crop,120),sowing:field(item?.sowing,10),
+  notes:field(item?.notes,2000),boundary:field(item?.boundary,50000)
+ }));
+ const demographics=farmerDemographics(raw.gender??'',raw.dateOfBirth??'',raw.reportedArea??'');
+ const payload={
+  ...demographics,reportedArea:demographics.reportedSqm===null?'':String(demographics.reportedSqm/10000),
+  mode:raw.mode,plan:raw.plan,name:field(raw.name,120),email:field(raw.email,254).toLowerCase(),
+  phone:field(raw.phone,60),community:field(raw.community,120),
+  farm:field(raw.farm,120),district:field(raw.district,120),fields:raw.mode==='full'?fields:[]
+ };
+ return {id,payload};
+}
+
+async function registerMonitoring(client:ReturnType<typeof createSupabase>,id:string){
+ const p=provider();
+ if(!env.FARMONAUT_API_KEY)throw new Error('Configure the Farmonaut key first.');
+ const db=service();
+ const current=await client.from('talazo_monitoring').select('environment').eq('id',id).single();
+ if(!current.data||current.data.environment!==p.environment)throw new Error('Request does not match the configured environment.');
+ const claimed=await rpc(client,'talazo_claim',{p_id:id,p_period:month()});
+ const z=claimed.zone;
+ let value;let candidateId:string|undefined;
+ try{
+  const ring=z.boundary.coordinates[0];
+  // Farmonaut test creation returns placeholder text, not a FieldID. Test reads
+  // accept a sample ID; it is never a real mapping and cannot enter live mode.
+  if(p.testing)value={FieldID:'1'};
+  else if(claimed.monitoring.status==='paused'&&claimed.monitoring.provider_id){
+   const resumed=await p.call('resumeFieldMonitoring',{FieldID:claimed.monitoring.provider_id});
+   if(!monitoringConfirmed(resumed,'resumed'))throw new Error('Resume confirmation requires reconciliation.');
+   value={FieldID:claimed.monitoring.provider_id};
+  }else{
+   const farm=await client.from('talazo_farms').select('name,district').eq('id',z.farm_id).single();
+   if(farm.error||!farm.data)throw new Error('Farm details could not be loaded.');
+   value=await p.call('submitField',{CropCode:z.crop_code,FieldName:fieldDetails(z,farm.data).FieldDescription,Points:ring.slice(0,-1),...(z.sowing_date?{SowingDate:String(Math.floor(Date.parse(z.sowing_date+'T00:00:00Z')/1000))}:{})});
+  }
+  if(!value?.FieldID)throw new Error('Registration response needs reconciliation.');
+  candidateId=String(value.FieldID);
+  if(!p.testing){
+   const verified=await p.call('getFarmerData',{FieldID:candidateId});
+   if(!matchesRegisteredBoundary(verified,candidateId,ring.slice(0,-1)))throw new Error('Provider did not confirm the registered boundary.');
+  }
+  const saved=await db.from('talazo_monitoring').update({provider_id:String(value.FieldID),status:'awaiting'}).eq('id',id);
+  if(saved.error)throw new Error('Registration storage needs reconciliation.');
+ }catch{
+  await db.from('talazo_monitoring').update({status:'uncertain',...(candidateId?{provider_id:candidateId}:{}),error:'Registration needs administrator reconciliation. The provider must confirm the field identifier and boundary. Do not resubmit blindly.'}).eq('id',id);
+  throw new Error('Registration is uncertain. Capacity stays reserved until reconciled.');
+ }
+ await syncMonitoring(id);
+ return {message:p.testing?'Sample preview enabled. No field was registered with Farmonaut. All observations are samples.':'Field registered and synchronization started.'};
+}
+
 /** Form actions remain server-side, use SvelteKit same-origin checks, and never trust a submitted provider ID. */
 export const portalActions={
+ saveFarmerDraft:async(event:RequestEvent)=>{
+  const {client}=await identity(event,true);
+  try{
+   const {id,payload}=await farmerRegistrationInput(event);
+   await rpc(client,'talazo_save_farmer_draft',{p_id:id,p_payload:payload});
+   return {message:'Farmer draft saved.'};
+  }catch(e){return fail(400,{message:safeMessage(e)});}
+ },
+ registerFarmer:async(event:RequestEvent)=>{
+  const {client}=await identity(event,true);
+  try{
+   const {id,payload}=await farmerRegistrationInput(event);
+   const {email,name}=payload;
+   if(!name||!/^\S+@[^\s@]+\.\S+$/.test(email)||email.split('@').length!==2)throw new Error('Enter a farmer name and valid email address.');
+   if(!payload.gender)throw new Error('Select the farmer’s gender.');
+   const fields=payload.fields.map(field=>{
+    if(!field.name||!field.crop||!field.boundary)throw new Error('Enter a name, crop and boundary for every field.');
+    let boundary;
+    try{boundary=JSON.parse(boundaryJSON(parseBoundary(field.boundary)));}catch{throw new Error('Each field needs a closed GeoJSON boundary with 3 to 500 corners.');}
+    return {...field,boundary,cropCode:standardCrop(field.crop).code};
+   });
+   if(payload.mode==='full'&&(!payload.farm||!fields.length))throw new Error('Add a farm and at least one field, or invite the farmer to complete setup.');
+   const existing=await client.from('talazo_accounts').select('user_id,status').eq('email',email).maybeSingle();
+   if(existing.error)throw new Error('Could not check the farmer register.');
+   if(existing.data){
+    const draft=await client.from('talazo_farmer_drafts').select('registered_user').eq('id',id).maybeSingle();
+    if(draft.data?.registered_user===existing.data.user_id)
+     return {message:'This farmer is already registered. Open their record to generate a fresh access link.'};
+    throw new Error('This farmer is already registered. Open their record to manage access.');
+   }
+   const db=service();
+   const options={redirectTo:origin()+'/activate',data:{display_name:name}};
+   let type:'invite'|'magiclink'='invite';
+   let generated=await db.auth.admin.generateLink({type,email,options});
+   if(['email_exists','user_already_exists'].includes(generated.error?.code||'')){
+    type='magiclink';
+    generated=await db.auth.admin.generateLink({type,email,options});
+   }
+   if(generated.error||!generated.data?.user||!generated.data.properties?.hashed_token)
+    throw new Error('Could not prepare farmer access. Check Supabase Auth and try again.');
+   await rpc(client,'talazo_register_farmer',{p_id:id,p_user:generated.data.user.id,p_payload:{...payload,fields}});
+   const invitation=origin()+'/auth/confirm?token_hash='+encodeURIComponent(generated.data.properties.hashed_token)+'&type='+type;
+   return {message:'Farmer registered and active. Share the private link to let them set up access.',invitation};
+  }catch(e){return fail(400,{message:safeMessage(e)});}
+ },
+ farmerPlan:async(event:RequestEvent)=>{
+  const {client}=await identity(event,true);
+  const form=await event.request.formData();
+  try{
+   if(!Object.hasOwn(farmerPlans,String(form.get('plan'))))throw new Error('Choose a valid farmer plan.');
+   await rpc(client,'talazo_farmer_plan',{p_user:form.get('user'),p_plan:form.get('plan')});
+   return {message:'Farmer plan updated.'};
+  }catch(e){return fail(400,{message:safeMessage(e)});}
+ },
+ farmerDemographics:async(event:RequestEvent)=>{
+  const {client}=await identity(event,true);
+  const form=await event.request.formData();
+  try{
+   const info=farmerDemographics(form.get('gender'),form.get('dateOfBirth'),form.get('reportedArea'));
+   await rpc(client,'talazo_farmer_demographics',{
+    p_user:form.get('user'),p_gender:info.gender||null,p_birth:info.dateOfBirth||null,p_reported_sqm:info.reportedSqm
+   });
+   return {message:'Farmer details updated.'};
+  }catch(e){return fail(400,{message:safeMessage(e)});}
+ },
  supportRequest:async(event:RequestEvent)=>{
   const {client}=await identity(event);
   const form=await event.request.formData();
@@ -347,46 +500,26 @@ export const portalActions={
   try{await rpc(a.client,'talazo_log_activity',{p_zone:f.get('zone'),p_date:f.get('date'),p_kind:f.get('kind'),p_notes:String(f.get('notes')||''),p_batch:String(f.get('batch')||'')});return {message:'Field activity recorded in your traceability register.'};}
   catch(e){return fail(400,{message:safeMessage(e)});}
  },
- register:async(event:RequestEvent)=>{
-  const a=await identity(event,true);const f=await event.request.formData();const id=String(f.get('monitoring'));
+ startLiveMonitoring:async(event:RequestEvent)=>{
+  const {client}=await identity(event,true);
+  const form=await event.request.formData();
   try{
-   const p=provider();
-   if(!env.FARMONAUT_API_KEY)throw new Error('Configure the Farmonaut key first.');
-   const db=service();
-   const current=await a.client.from('talazo_monitoring').select('environment').eq('id',id).single();
-   if(!current.data||current.data.environment!==p.environment)throw new Error('Request does not match the configured environment.');
-   const claimed=await rpc(a.client,'talazo_claim',{p_id:id,p_period:month()});
-   const z=claimed.zone;
-   let value;let candidateId:string|undefined;
-   try{
-    const ring=z.boundary.coordinates[0];
-    // Farmonaut test creation returns placeholder text, not a FieldID. Test reads
-    // accept a sample ID; it is never a real mapping and cannot enter live mode.
-    if(p.testing)value={FieldID:'1'};
-    else if(claimed.monitoring.status==='paused'&&claimed.monitoring.provider_id){
-     const resumed=await p.call('resumeFieldMonitoring',{FieldID:claimed.monitoring.provider_id});
-     if(!monitoringConfirmed(resumed,'resumed'))throw new Error('Resume confirmation requires reconciliation.');
-     value={FieldID:claimed.monitoring.provider_id};
-    }else{
-     const farm=await a.client.from('talazo_farms').select('name,district').eq('id',z.farm_id).single();
-     if(farm.error||!farm.data)throw new Error('Farm details could not be loaded.');
-     value=await p.call('submitField',{CropCode:z.crop_code,FieldName:fieldDetails(z,farm.data).FieldDescription,Points:ring.slice(0,-1),...(z.sowing_date?{SowingDate:String(Math.floor(Date.parse(z.sowing_date+'T00:00:00Z')/1000))}:{})});
-    }
-    if(!value?.FieldID)throw new Error('Registration response needs reconciliation.');
-    candidateId=String(value.FieldID);
-    if(!p.testing){
-     const verified=await p.call('getFarmerData',{FieldID:candidateId});
-     if(!matchesRegisteredBoundary(verified,candidateId,ring.slice(0,-1)))throw new Error('Provider did not confirm the registered boundary.');
-    }
-    const saved=await db.from('talazo_monitoring').update({provider_id:String(value.FieldID),status:'awaiting'}).eq('id',id);
-    if(saved.error)throw new Error('Registration storage needs reconciliation.');
-   }catch{
-    await db.from('talazo_monitoring').update({status:'uncertain',...(candidateId?{provider_id:candidateId}:{}),error:'Registration needs administrator reconciliation. The provider must confirm the field identifier and boundary. Do not resubmit blindly.'}).eq('id',id);
-    throw new Error('Registration is uncertain. Capacity stays reserved until reconciled.');
-   }
-   await syncMonitoring(id);
-   return {message:p.testing?'Sample preview enabled. No field was registered with Farmonaut. All observations are samples.':'Field registered and synchronization started.'};
+   if(provider().environment!=='live'||!env.FARMONAUT_API_KEY)throw new Error('Configure Farmonaut in live mode before starting live monitoring.');
+   const zone=String(form.get('zone')||'');
+   const field=await client.from('talazo_zones').select('id').eq('id',zone).maybeSingle();
+   if(field.error||!field.data)throw new Error('Mapped field not found.');
+   await rpc(client,'talazo_request',{p_zone:zone,p_environment:'live'});
+   const record=await client.from('talazo_monitoring').select('id,status').eq('zone_id',zone).eq('environment','live').single();
+   if(record.error||!record.data)throw new Error('Could not load the live monitoring request.');
+   if(!['requested','paused'].includes(record.data.status))throw new Error('Live monitoring already has a record for this field. Review it in Monitoring requests.');
+   return await registerMonitoring(client,record.data.id);
   }catch(e){return fail(400,{message:safeMessage(e)});}
+ },
+ register:async(event:RequestEvent)=>{
+  const {client}=await identity(event,true);
+  const form=await event.request.formData();
+  try{return await registerMonitoring(client,String(form.get('monitoring')||''));}
+  catch(e){return fail(400,{message:safeMessage(e)});}
  },
  sync:async(event:RequestEvent)=>{
   const a=await identity(event,true);const f=await event.request.formData();const id=String(f.get('monitoring'));
