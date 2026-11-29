@@ -4,7 +4,7 @@ const connectionString=process.env.SUPABASE_DB_URL;
 if(!connectionString)throw new Error('Add SUPABASE_DB_URL to your local .env; its value is never printed.');
 const db=new pg.Client({connectionString});
 const file=process.argv[2]||'002_satellite.sql';
-if(!/^0(0[2-9]|1[0-6])_[a-z_]+\.sql$/.test(file))throw new Error('Unknown pilot migration');
+if(!/^0(0[2-9]|1[0-9]|2[01])_[a-z_]+\.sql$/.test(file))throw new Error('Unknown pilot migration');
 try{
  await db.connect();
  const existing=await db.query("select to_regclass('public.talazo_accounts') as present");

@@ -21,7 +21,7 @@ npm run dev
 
 Open http://127.0.0.1:5174. Configure both `PUBLIC_SUPABASE_URL` and server-only `SUPABASE_URL`, the publishable and service keys, and `SUPABASE_DB_URL` for operator migrations. Use `FARMONAUT_TEST_MODE=true` for sample responses; live mode requires an authorized paid account and approved field mapping.
 
-For the web app and automatic satellite polling together, use `npm run dev:local` instead of `npm run dev` after stopping the older dev process. See [local satellite workflows and checks](docs/LOCAL-DEVELOPMENT-DELIVERY.md) for field/season edits, mapped imagery, history, CSV exports, in-app alerts and the later Vercel release gates.
+The local dev server also starts satellite polling when `SATELLITE_JOB_SECRET` is configured. See [local satellite workflows and checks](docs/LOCAL-DEVELOPMENT-DELIVERY.md) for field and season edits, mapped imagery, history, CSV exports, in-app alerts, and deployment checks.
 
 Apply the additive files under `supabase/pilot/` in numeric order using `node --env-file=.env scripts/apply-pilot.mjs <filename.sql>` against the intended database. The pilot expects the base platform schema, including `platform_admins` and `profiles`; review `supabase/migrations/001_foundation.sql` before provisioning a new database. Do not run historical migrations blindly on an existing database.
 
